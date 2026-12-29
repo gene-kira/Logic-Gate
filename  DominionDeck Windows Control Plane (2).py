@@ -1,0 +1,484 @@
+"""DominionDeck Windows Control Plane - standard library, Windows 10/11."""
+import os, sys, json, time, shutil, ctypes, queue, threading, subprocess, tempfile
+from pathlib import Path
+from datetime import datetime
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, scrolledtext
+
+WIN = sys.platform == 'win32'
+if WIN:
+    import winreg
+HOME = Path.home() / 'DominionDeck_ControlPlane'
+HOME.mkdir(parents=True, exist_ok=True)
+JOURNAL = HOME / 'changes.jsonl'
+
+# Explicit allowlist: these are optional user settings, not universal 'repairs'.
+SETTINGS = [
+ ('Explorer','Show file extensions','HKCU',r'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced','HideFileExt',0,1,'Shows known file extensions in Explorer.','Explorer restart may be required.'),
+ ('Explorer','Show hidden files','HKCU',r'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced','Hidden',1,2,'Shows hidden files in Explorer.','Explorer restart may be required.'),
+ ('Explorer','Show protected OS files','HKCU',r'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced','ShowSuperHidden',1,0,'Shows protected operating system files. Handle with care.','High visibility risk; Explorer restart may be required.'),
+ ('Explorer','Show full path in title bar','HKCU',r'Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState','FullPath',1,0,'Displays full folder paths where supported.','Explorer restart may be required.'),
+ ('Desktop','Disable window minimize animations','HKCU',r'Control Panel\Desktop\WindowMetrics','MinAnimate','0','1','Reduces minimize and restore animations.','Sign out may be required.'),
+ ('Desktop','Enable window minimize animations','HKCU',r'Control Panel\Desktop\WindowMetrics','MinAnimate','1','0','Restores minimize and restore animations.','Sign out may be required.'),
+ ('Privacy','Disable advertising identifier','HKCU',r'Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo','Enabled',0,1,'Turns off the per-user advertising identifier where supported.','Policy and Windows version can override this.'),
+ ('Privacy','Disable tailored experiences','HKCU',r'Software\Microsoft\Windows\CurrentVersion\Privacy','TailoredExperiencesWithDiagnosticDataEnabled',0,1,'Disables tailored experiences using diagnostic data where supported.','Windows version and policies may override this.'),
+ ('Accessibility','Disable keyboard shortcut sticky keys prompt','HKCU',r'Control Panel\Accessibility\StickyKeys','Flags','506','510','Changes Sticky Keys shortcut behavior for this user.','Accessibility preferences may be affected.'),
+]
+REPAIRS = [
+ ('DISM image health check',['DISM','/Online','/Cleanup-Image','/CheckHealth'],False),
+ ('DISM image scan',['DISM','/Online','/Cleanup-Image','/ScanHealth'],False),
+ ('DISM image restore',['DISM','/Online','/Cleanup-Image','/RestoreHealth'],True),
+ ('System file verification',['sfc','/verifyonly'],False),
+ ('System file repair',['sfc','/scannow'],True),
+ ('DNS cache flush',['ipconfig','/flushdns'],True),
+ ('Network configuration',['ipconfig','/all'],False),
+ ('Windows IP routing',['route','print'],False),
+ ('Disk free space',['cmd','/c','fsutil volume diskfree %SystemDrive%'],False),
+]
+
+def admin():
+    if not WIN: return False
+    try: return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception: return False
+
+def get_value(s):
+    hive = winreg.HKEY_CURRENT_USER if s[2]=='HKCU' else winreg.HKEY_LOCAL_MACHINE
+    try:
+        with winreg.OpenKey(hive,s[3],0,winreg.KEY_READ) as key:
+            v,t=winreg.QueryValueEx(key,s[4]); return {'exists':True,'value':v,'type':t}
+    except FileNotFoundError: return {'exists':False,'value':None,'type':None}
+
+def set_value(s,value):
+    hive = winreg.HKEY_CURRENT_USER if s[2]=='HKCU' else winreg.HKEY_LOCAL_MACHINE
+    with winreg.CreateKeyEx(hive,s[3],0,winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key,s[4],0,winreg.REG_SZ if isinstance(value,str) else winreg.REG_DWORD,value)
+
+def restore_value(s,old):
+    hive = winreg.HKEY_CURRENT_USER if s[2]=='HKCU' else winreg.HKEY_LOCAL_MACHINE
+    if old['exists']:
+        with winreg.CreateKeyEx(hive,s[3],0,winreg.KEY_SET_VALUE) as key: winreg.SetValueEx(key,s[4],0,old['type'],old['value'])
+    else:
+        try:
+            with winreg.OpenKey(hive,s[3],0,winreg.KEY_SET_VALUE) as key: winreg.DeleteValue(key,s[4])
+        except FileNotFoundError: pass
+
+def cache_targets():
+    base=os.environ.get('LOCALAPPDATA')
+    if not base: return []
+    p=Path(base); result=[p/'Microsoft'/'Copilot',p/'Microsoft'/'Edge'/'User Data'/'Default'/'Code Cache']
+    packages=p/'Packages'
+    if packages.exists():
+        for pkg in packages.glob('*Copilot*'): result += [pkg/'LocalCache',pkg/'AC'/'Temp']
+    return [x for x in dict.fromkeys(result) if x.is_dir() and not x.is_symlink()]
+
+class App:
+    def __init__(self,root):
+        self.root=root; self.root.title('DominionDeck | Windows Control Plane'); self.root.geometry('1130x750'); self.root.minsize(800,540)
+        self.events=queue.Queue(); self.busy=False; self.current=None
+        self.status=tk.StringVar(value='Ready | '+('Administrator' if admin() else 'Standard user'))
+        self.search=tk.StringVar(); self.search.trace_add('write',lambda *_:self.populate())
+        self.build(); self.root.after(100,self.poll); self.populate()
+    def build(self):
+        sty=ttk.Style(); sty.theme_use('clam')
+        sty.configure('TNotebook.Tab',padding=(16,9)); sty.configure('Treeview',rowheight=28)
+        bar=ttk.Frame(self.root,padding=12); bar.pack(fill='x')
+        ttk.Label(bar,text='DOMINIONDECK  /  WINDOWS CONTROL PLANE',font=('Segoe UI',16,'bold')).pack(side='left')
+        ttk.Button(bar,text='Open Windows Settings',command=lambda:self.open_uri('ms-settings:')).pack(side='right',padx=5)
+        ttk.Button(bar,text='Open Backup Folder',command=lambda:os.startfile(HOME) if WIN else None).pack(side='right')
+        self.tabs=ttk.Notebook(self.root); self.tabs.pack(fill='both',expand=True,padx=12,pady=5)
+        self.settings=ttk.Frame(self.tabs); self.repair=ttk.Frame(self.tabs); self.cache=ttk.Frame(self.tabs); self.history=ttk.Frame(self.tabs)
+        for frame,name in [(self.settings,'CONTROL MATRIX'),(self.repair,'REPAIR LAB'),(self.cache,'CACHE VAULT'),(self.history,'ROLLBACK / AUDIT')]: self.tabs.add(frame,text=name)
+        head=ttk.Frame(self.settings,padding=8); head.pack(fill='x')
+        ttk.Label(head,text='Search settings:').pack(side='left'); ttk.Entry(head,textvariable=self.search).pack(side='left',fill='x',expand=True,padx=10)
+        self.tree=ttk.Treeview(self.settings,columns=('group','name','current','target'),show='headings',selectmode='browse')
+        for col,width in [('group',110),('name',310),('current',150),('target',130)]: self.tree.heading(col,text=col.upper()); self.tree.column(col,width=width)
+        self.tree.pack(fill='both',expand=True,padx=8); self.tree.bind('<<TreeviewSelect>>',self.select)
+        self.info=tk.StringVar(value='Select a setting to inspect it.'); ttk.Label(self.settings,textvariable=self.info,wraplength=950,justify='left',padding=10).pack(fill='x')
+        actions=ttk.Frame(self.settings,padding=8); actions.pack(fill='x')
+        ttk.Button(actions,text='Preview Change',command=self.preview).pack(side='left',padx=4)
+        ttk.Button(actions,text='Apply Selected',command=self.apply).pack(side='left',padx=4)
+        ttk.Button(actions,text='Refresh Values',command=self.populate).pack(side='left',padx=4)
+        ttk.Label(self.repair,text='Official Windows diagnostics and repair commands | Only one job runs at a time.',padding=12).pack(anchor='w')
+        self.repairlist=tk.Listbox(self.repair,height=12,exportselection=False)
+        for name,_,mut in REPAIRS:self.repairlist.insert('end',name+('  [REPAIR]' if mut else '  [CHECK]'))
+        self.repairlist.pack(fill='x',padx=12)
+        rf=ttk.Frame(self.repair,padding=12); rf.pack(fill='x')
+        ttk.Button(rf,text='Preview Command',command=self.preview_repair).pack(side='left',padx=4)
+        ttk.Button(rf,text='Run Selected Command',command=self.run_repair).pack(side='left',padx=4)
+        ttk.Button(rf,text='Cancel Running Command',command=self.cancel).pack(side='left',padx=4)
+        ttk.Label(self.cache,text='Copilot / Edge cache targets. Backup and verify before any deletion.',padding=12).pack(anchor='w')
+        self.cachelist=tk.Listbox(self.cache,height=10,selectmode='extended'); self.cachelist.pack(fill='both',expand=True,padx=12)
+        cf=ttk.Frame(self.cache,padding=12); cf.pack(fill='x')
+        ttk.Button(cf,text='Discover Cache',command=self.scan_cache).pack(side='left',padx=4)
+        ttk.Button(cf,text='Preview Selected',command=self.preview_cache).pack(side='left',padx=4)
+        ttk.Button(cf,text='Backup + Clear Selected',command=self.clear_cache).pack(side='left',padx=4)
+        ttk.Label(self.cache,text='Safety: no forced process termination, suspension, or reboot deletion. Locked files are reported, not forced.',padding=12).pack(anchor='w')
+        hf=ttk.Frame(self.history,padding=10); hf.pack(fill='x')
+        ttk.Button(hf,text='Reload History',command=self.load_history).pack(side='left',padx=4)
+        ttk.Button(hf,text='Rollback Selected Registry Change',command=self.rollback).pack(side='left',padx=4)
+        self.hist=tk.Listbox(self.history,exportselection=False); self.hist.pack(fill='both',expand=True,padx=12,pady=8)
+        logframe=ttk.LabelFrame(self.root,text='Live Event Bus / Execution Evidence',padding=5); logframe.pack(fill='both',expand=False,padx=12,pady=5)
+        self.log=scrolledtext.ScrolledText(logframe,height=9,state='disabled',font=('Consolas',9)); self.log.pack(fill='both',expand=True)
+        ttk.Label(self.root,textvariable=self.status,relief='sunken',anchor='w',padding=5).pack(fill='x')
+        self.scan_cache(); self.load_history()
+    def emit(self,msg): self.events.put(('log',str(msg)))
+    def poll(self):
+        try:
+            while True:
+                kind,data=self.events.get_nowait()
+                if kind=='log':
+                    self.log.config(state='normal'); self.log.insert('end',f'{datetime.now():%H:%M:%S}  {data}\n'); self.log.see('end'); self.log.config(state='disabled')
+                elif kind=='done': self.busy=False; self.current=None; self.status.set(data); self.populate(); self.scan_cache(); self.load_history()
+        except queue.Empty: pass
+        self.root.after(100,self.poll)
+    def work(self,fn,label):
+        if self.busy: messagebox.showwarning('Busy','Another operation is running.'); return
+        self.busy=True; self.status.set(label)
+        def wrapper():
+            try: fn(); msg='Finished: '+label
+            except Exception as e: self.emit('ERROR: '+repr(e)); msg='Failed: '+label
+            self.events.put(('done',msg))
+        threading.Thread(target=wrapper,daemon=True).start()
+    def populate(self):
+        selected=self.tree.selection(); chosen=selected[0] if selected else None
+        self.tree.delete(*self.tree.get_children())
+        for i,s in enumerate(SETTINGS):
+            if self.search.get().lower() not in (' '.join(map(str,s))).lower():continue
+            try: old=get_value(s) if WIN else {'exists':False}; val=str(old['value']) if old['exists'] else '(not set)'
+            except Exception as e:val='Error: '+str(e)
+            self.tree.insert('', 'end',iid=str(i),values=(s[0],s[1],val,str(s[5])))
+        if chosen and self.tree.exists(chosen):self.tree.selection_set(chosen)
+    def chosen(self):
+        ids=self.tree.selection(); return SETTINGS[int(ids[0])] if ids else None
+    def select(self,_=None):
+        s=self.chosen()
+        if s:self.info.set(f'{s[6]}  |  Note: {s[7]}  |  Registry: {s[2]}\\{s[3]}\\{s[4]}')
+    def preview(self):
+        s=self.chosen()
+        if s: messagebox.showinfo('Change preview',f'{s[1]}\nCurrent: {get_value(s) if WIN else "Windows only"}\nProposed: {s[5]}\n\n{s[6]}\n{s[7]}')
+    def record(self,data):
+        with JOURNAL.open('a',encoding='utf-8') as f:f.write(json.dumps({'time':datetime.now().isoformat(),**data},default=str)+'\n')
+    def apply(self):
+        s=self.chosen()
+        if not s or not WIN:return
+        old=get_value(s)
+        if not messagebox.askyesno('Apply with rollback',f'{s[1]}\n\nBefore: {old}\nAfter: {s[5]}\n\n{s[7]}\n\nApply?'):return
+        try:
+            set_value(s,s[5]); actual=get_value(s)
+            if actual['value']!=s[5]:raise RuntimeError('Readback mismatch')
+            self.record({'kind':'registry','index':SETTINGS.index(s),'old':old,'new':actual,'result':'verified'})
+            self.emit('Verified registry change: '+s[1]);self.populate();self.load_history()
+        except Exception as e:messagebox.showerror('Change failed',str(e))
+    def preview_repair(self):
+        ids=self.repairlist.curselection()
+        if ids:
+            name,cmd,mut=REPAIRS[ids[0]];messagebox.showinfo('Command preview',f'{name}\n\n{ " ".join(cmd)}\n\n'+('May modify Windows.' if mut else 'Diagnostic command.'))
+    def run_repair(self):
+        ids=self.repairlist.curselection()
+        if not ids or not WIN:return
+        name,cmd,mut=REPAIRS[ids[0]]
+        if not admin() and (mut or cmd[0].lower() in ('sfc','dism')):
+            messagebox.showwarning('Administrator required','Relaunch the application as Administrator to run this command.');return
+        if not messagebox.askyesno('Run Windows command',f'{name}\n\n{" ".join(cmd)}\n\nProceed?'):return
+        def job():
+            self.emit('START '+name)
+            flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+            command=[os.path.expandvars(x) for x in cmd]
+            with subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,errors='replace',creationflags=flags) as p:
+                self.current=p
+                for line in p.stdout:self.emit(line.rstrip())
+                rc=p.wait()
+            self.emit(f'EXIT {name}: {rc}')
+            self.record({'kind':'command','name':name,'command':command,'returncode':rc})
+        self.work(job,name)
+    def cancel(self):
+        if self.current and self.current.poll() is None and messagebox.askyesno('Cancel','Terminate the active command?'):
+            self.current.terminate();self.emit('Cancellation requested. Partial changes may remain.')
+    def scan_cache(self):
+        self.targets=cache_targets();self.cachelist.delete(0,'end')
+        for p in self.targets:self.cachelist.insert('end',str(p))
+    def selected_targets(self):return [self.targets[i] for i in self.cachelist.curselection()]
+    def preview_cache(self):
+        ps=self.selected_targets()
+        messagebox.showinfo('Cache preview','\n'.join(map(str,ps)) if ps else 'Select one or more cache folders.')
+    def clear_cache(self):
+        ps=self.selected_targets()
+        if not ps or not WIN:return
+        if not messagebox.askyesno('Backup and clear',f'Back up and then delete contents of {len(ps)} selected cache folders?\n\nClose Copilot / Edge first. No locked files will be forcibly removed.'):return
+        def job():
+            dest=HOME/'CacheBackups'/datetime.now().strftime('%Y%m%d_%H%M%S_%f');dest.mkdir(parents=True)
+            for i,p in enumerate(ps):
+                if not p.is_dir() or p.is_symlink():continue
+                backup=dest/f'{i}_{p.name}'
+                try:
+                    shutil.copytree(p,backup,symlinks=True)
+                    self.emit('Backup completed: '+str(backup))
+                except Exception as e:self.emit(f'Backup FAILED, skipping deletion of {p}: {e}');continue
+                try:
+                    shutil.rmtree(p)
+                    self.emit('Cleared: '+str(p))
+                    self.record({'kind':'cache','original':str(p),'backup':str(backup),'result':'cleared'})
+                except Exception as e:self.emit(f'Cache clear incomplete: {p}: {e}')
+            self.emit('Backup folder: '+str(dest))
+        self.work(job,'Cache backup and clear')
+    def load_history(self):
+        self.records=[];self.hist.delete(0,'end')
+        if JOURNAL.exists():
+            for line in JOURNAL.read_text(encoding='utf-8').splitlines():
+                try:self.records.append(json.loads(line))
+                except json.JSONDecodeError:pass
+        for r in reversed(self.records):self.hist.insert('end',f'{r.get("time", "?")} | {r.get("kind")} | {r.get("name",r.get("index",r.get("original", "")))} | {r.get("result",r.get("returncode", ""))}')
+    def rollback(self):
+        ids=self.hist.curselection()
+        if not ids or not WIN:return
+        r=list(reversed(self.records))[ids[0]]
+        if r.get('kind')!='registry':messagebox.showinfo('Rollback','Only registry entries have automatic rollback. Cache backups are available in the backup folder.');return
+        s=SETTINGS[r['index']]
+        if not messagebox.askyesno('Rollback',f'Restore the original value for {s[1]}?\n\nThis may overwrite subsequent changes to that setting.'):return
+        try:
+            before=get_value(s);restore_value(s,r['old']);after=get_value(s)
+            if after!=r['old']:raise RuntimeError('Rollback readback mismatch')
+            self.record({'kind':'rollback','index':r['index'],'old':before,'new':after,'result':'verified'})
+            self.emit('Rollback verified: '+s[1]);self.populate();self.load_history()
+        except Exception as e:messagebox.showerror('Rollback failed',str(e))
+    def open_uri(self,uri):
+        if WIN:os.startfile(uri)
+
+
+# Digital Twin V2: snapshot and rule-based risk inference. No remote model or cloud dependency.
+import importlib.util
+import platform
+import hashlib
+
+SNAPSHOTS = HOME / 'Snapshots'
+SNAPSHOTS.mkdir(exist_ok=True)
+
+def powershell_json(script, timeout=35):
+    result=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',
+        '$ErrorActionPreference="SilentlyContinue"; '+script],capture_output=True,text=True,
+        errors='replace',timeout=timeout,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f'PowerShell exit {result.returncode}')
+    raw=result.stdout.strip()
+    if not raw:return []
+    return json.loads(raw)
+
+def collect_twin():
+    data={'created':datetime.now().isoformat(),'computer':os.environ.get('COMPUTERNAME','unknown'),
+          'os':platform.platform(),'admin':admin(),'settings':{},'errors':{},'events':[],
+          'services':[],'disk':{},'minidumps':[],'memory':{},'drivers':[]}
+    for i,s in enumerate(SETTINGS):
+        try:data['settings'][str(i)]=get_value(s)
+        except Exception as e:data['errors']['registry_'+str(i)]=str(e)
+    drive=Path(os.environ.get('SystemDrive','C:')+'\\')
+    try:
+        usage=shutil.disk_usage(drive)
+        data['disk']={'total':usage.total,'free':usage.free,'free_percent':round(100*usage.free/max(usage.total,1),2)}
+    except Exception as e:data['errors']['disk']=str(e)
+    dump=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'Minidump'
+    try:data['minidumps']=[{'name':p.name,'modified':datetime.fromtimestamp(p.stat().st_mtime).isoformat()} for p in sorted(dump.glob('*.dmp'),key=lambda p:p.stat().st_mtime,reverse=True)[:20]]
+    except Exception as e:data['errors']['dumps']=str(e)
+    queries={
+       'events':"Get-WinEvent -FilterHashtable @{LogName='System';Id=41,1001,6008,7,51,55;StartTime=(Get-Date).AddDays(-14)} -MaxEvents 80 | Select-Object TimeCreated,Id,ProviderName,LevelDisplayName,Message | ConvertTo-Json -Depth 3 -Compress",
+       'services':"Get-Service | Where-Object {$_.Name -in @('WinDefend','wuauserv','BITS','EventLog','Winmgmt','wscsvc')} | Select-Object Name,Status,StartType | ConvertTo-Json -Compress",
+       'drivers':"Get-CimInstance Win32_PnPSignedDriver | Where-Object {$_.DeviceName -and $_.DriverVersion} | Select-Object -First 100 DeviceName,DriverVersion,DriverDate,Manufacturer | ConvertTo-Json -Compress"
+    }
+    for key,script in queries.items():
+        try:
+            obj=powershell_json(script)
+            data[key]=obj if isinstance(obj,list) else ([obj] if obj else [])
+        except Exception as e:data['errors'][key]=str(e)
+    try:
+        if importlib.util.find_spec('psutil'):
+            import psutil
+            mem=psutil.virtual_memory()
+            data['memory']={'total':mem.total,'available':mem.available,'percent':mem.percent}
+    except Exception as e:data['errors']['memory']=str(e)
+    return data
+
+def infer_risks(twin):
+    findings=[]
+    def add(severity,topic,evidence,action):findings.append({'severity':severity,'topic':topic,'evidence':evidence,'suggestion':action})
+    free=twin.get('disk',{}).get('free_percent')
+    if free is not None and free<15:
+        add('HIGH' if free<10 else 'MEDIUM','Low system drive free space',f'{free}% free','Review storage usage; avoid blind deletion. Back up files before cleanup.')
+    events=twin.get('events',[])
+    for eventid,label in [(1001,'Bugcheck report'),(41,'Unexpected restart / power loss'),(6008,'Unexpected shutdown'),(7,'Disk error')]:
+        matching=[e for e in events if e.get('Id')==eventid]
+        if matching:
+            add('HIGH' if eventid in (1001,7) else 'MEDIUM',label,
+                f'{len(matching)} matching event(s) in collected window',
+                'Inspect event details and timestamps; correlate with drivers, power, and hardware. An event alone does not prove root cause.')
+    if twin.get('minidumps'):
+        add('MEDIUM','Crash dump evidence',f'{len(twin["minidumps"])} recent dump file(s) listed',
+            'Analyze dump files with WinDbg before replacing drivers. This tool does not parse dumps.')
+    statuses={s.get('Name','').lower():str(s.get('Status','')).lower() for s in twin.get('services',[])}
+    for key in ('windefend','eventlog','wscsvc'):
+        if key in statuses and statuses[key] not in ('running','4'):
+            add('HIGH','Security / logging service status',f'{key}: {statuses[key]}',
+                'Inspect Windows Security and service configuration. Do not blindly force-start protected services.')
+    if twin.get('errors'):
+        add('INFO','Incomplete snapshot',', '.join(twin['errors'].keys()),'Re-run with sufficient permissions and verify the missing evidence.')
+    if not findings:add('INFO','No matching rules triggered','Collected indicators did not cross configured thresholds.','This does not certify Windows stability or predict future crashes.')
+    return findings
+
+def build_plan(twin, desired):
+    changes=[]; conflicts=[]
+    for index,value in desired.items():
+        s=SETTINGS[int(index)]
+        old=twin.get('settings',{}).get(str(index))
+        if old is None:conflicts.append('Missing baseline for '+s[1]);continue
+        if old.get('exists') and old.get('value')==value:continue
+        changes.append({'index':int(index),'name':s[1],'before':old,'after':value,'note':s[7]})
+    if any(x['index']==4 for x in changes) and any(x['index']==5 for x in changes):
+        conflicts.append('Opposing animation controls are both staged.')
+    if twin.get('errors'):conflicts.append('Snapshot is incomplete; review collection errors.')
+    return {'created':datetime.now().isoformat(),'baseline':twin.get('created'),
+            'changes':changes,'conflicts':conflicts,
+            'recovery':['Export the snapshot and plan.','Create a restore point if System Protection permits.',
+                        'Apply one change at a time after confirmation.','Verify registry readback and test affected feature.',
+                        'Use the Audit tab to reverse registry changes; System Restore is a separate Windows operation.']}
+
+class DigitalTwinApp(App):
+    def build(self):
+        super().build()
+        self.twin_tab=ttk.Frame(self.tabs);self.tabs.insert(0,self.twin_tab,text='DIGITAL TWIN + AI')
+        self.tabs.select(self.twin_tab)
+        self.twin=None;self.staged={};self.last_plan=None
+        top=ttk.Frame(self.twin_tab,padding=10);top.pack(fill='x')
+        ttk.Button(top,text='Capture Live Twin',command=self.capture).pack(side='left',padx=3)
+        ttk.Button(top,text='Load Snapshot',command=self.load_twin).pack(side='left',padx=3)
+        ttk.Button(top,text='Analyze Risks',command=self.analyze).pack(side='left',padx=3)
+        ttk.Button(top,text='Build Recovery Plan',command=self.plan).pack(side='left',padx=3)
+        ttk.Button(top,text='Create Restore Point',command=self.restore_point).pack(side='left',padx=3)
+        mid=ttk.Frame(self.twin_tab,padding=8);mid.pack(fill='x')
+        ttk.Label(mid,text='Stage setting:').pack(side='left')
+        self.stage_index=tk.StringVar(value='0')
+        self.stage_combo=ttk.Combobox(mid,state='readonly',width=46,values=[f'{i}: {s[1]}' for i,s in enumerate(SETTINGS)])
+        self.stage_combo.current(0);self.stage_combo.pack(side='left',padx=5)
+        ttk.Button(mid,text='Stage Target',command=self.stage).pack(side='left',padx=4)
+        ttk.Button(mid,text='Clear Staging',command=self.clear_stage).pack(side='left',padx=4)
+        ttk.Button(mid,text='Apply Reviewed Plan',command=self.apply_plan).pack(side='left',padx=4)
+        controls=ttk.Frame(self.twin_tab,padding=8);controls.pack(fill='x')
+        ttk.Button(controls,text='Dependency Autoloader',command=self.autoload).pack(side='left',padx=4)
+        ttk.Button(controls,text='Start Safe Monitor',command=self.start_monitor).pack(side='left',padx=4)
+        ttk.Button(controls,text='Stop Monitor',command=self.stop_monitor).pack(side='left',padx=4)
+        self.monitor_enabled=False
+        ttk.Label(self.twin_tab,text='Local evidence-based AI advisor (rule engine, not a trained model). No silent system changes. No BSOD prevention guarantee.',padding=6).pack(anchor='w')
+        self.twintext=scrolledtext.ScrolledText(self.twin_tab,wrap='word',font=('Consolas',10))
+        self.twintext.pack(fill='both',expand=True,padx=10,pady=6)
+        self.show_twin('Capture a snapshot to inspect Windows health.\nStaged changes remain inert until you approve an explicit plan.')
+    def show_twin(self,text):
+        self.twintext.delete('1.0','end');self.twintext.insert('end',text)
+    def capture(self):
+        def job():
+            t=collect_twin();p=SNAPSHOTS/(datetime.now().strftime('twin_%Y%m%d_%H%M%S_%f')+'.json')
+            p.write_text(json.dumps(t,indent=2,default=str),encoding='utf-8')
+            self.events.put(('twin',t));self.emit('Digital Twin saved: '+str(p))
+        self.work(job,'Capture system snapshot')
+    def poll(self):
+        try:
+            while True:
+                kind,data=self.events.get_nowait()
+                if kind=='twin':
+                    self.twin=data;self.last_plan=None
+                    self.show_twin(json.dumps({'snapshot':data['created'],'os':data['os'],'disk':data['disk'],
+                        'events':len(data['events']),'drivers':len(data['drivers']),
+                        'minidumps':data['minidumps'],'errors':data['errors']},indent=2))
+                elif kind=='report':self.show_twin(data)
+                elif kind=='log':
+                    self.log.config(state='normal');self.log.insert('end',f'{datetime.now():%H:%M:%S}  {data}\n');self.log.see('end');self.log.config(state='disabled')
+                elif kind=='done':self.busy=False;self.current=None;self.status.set(data);self.populate();self.scan_cache();self.load_history()
+        except queue.Empty:pass
+        self.root.after(100,self.poll)
+    def load_twin(self):
+        p=filedialog.askopenfilename(initialdir=SNAPSHOTS,filetypes=[('JSON','*.json')])
+        if not p:return
+        try:
+            data=json.loads(Path(p).read_text(encoding='utf-8'))
+            if not isinstance(data.get('settings'),dict) or not isinstance(data.get('created'),str):raise ValueError('Invalid snapshot')
+            self.twin=data;self.last_plan=None;self.show_twin('Loaded snapshot: '+data['created']+'\n'+json.dumps(data.get('errors',{}),indent=2))
+        except Exception as e:messagebox.showerror('Load failed',str(e))
+    def analyze(self):
+        if not self.twin:messagebox.showwarning('No twin','Capture or load a snapshot first.');return
+        findings=infer_risks(self.twin)
+        lines=['LOCAL AI ADVISOR | Evidence-based rules, not failure prediction','']
+        for f in findings:lines += [f'[{f["severity"]}] {f["topic"]}', 'Evidence: '+f['evidence'],'Suggestion: '+f['suggestion'],'']
+        self.show_twin('\n'.join(lines))
+    def stage(self):
+        i=self.stage_combo.current()
+        if i<0:return
+        self.staged[str(i)]=SETTINGS[i][5];self.last_plan=None
+        self.show_twin('Staged targets (NOT applied):\n'+json.dumps({SETTINGS[int(k)][1]:v for k,v in self.staged.items()},indent=2))
+    def clear_stage(self):self.staged.clear();self.last_plan=None;self.show_twin('Staging cleared. No settings modified.')
+    def plan(self):
+        if not self.twin:messagebox.showwarning('No twin','Capture or load a snapshot first.');return
+        self.last_plan=build_plan(self.twin,self.staged)
+        p=SNAPSHOTS/(datetime.now().strftime('plan_%Y%m%d_%H%M%S_%f')+'.json')
+        p.write_text(json.dumps(self.last_plan,indent=2),encoding='utf-8')
+        self.show_twin(json.dumps(self.last_plan,indent=2));self.emit('Plan exported: '+str(p))
+    def apply_plan(self):
+        p=self.last_plan
+        if not p or not p['changes']:messagebox.showwarning('No plan','Build a plan with staged changes first.');return
+        if p['conflicts']:messagebox.showwarning('Blocked','Resolve plan conflicts first:\n'+'\n'.join(p['conflicts']));return
+        if not self.twin or self.twin.get('computer')!=os.environ.get('COMPUTERNAME','unknown'):
+            messagebox.showerror('Wrong machine','Snapshot must match this computer.');return
+        if not messagebox.askyesno('Apply with verification',f'Apply {len(p["changes"])} reviewed registry change(s)?\n\nExisting values will be checked again before every write.'):return
+        applied=[]
+        try:
+            for c in p['changes']:
+                s=SETTINGS[c['index']];before=get_value(s)
+                if before!=c['before']:raise RuntimeError('Baseline drift: '+s[1])
+                set_value(s,c['after']);after=get_value(s)
+                if after['value']!=c['after']:raise RuntimeError('Verification failed: '+s[1])
+                self.record({'kind':'registry','index':c['index'],'old':before,'new':after,'result':'verified'})
+                applied.append((s,before));self.emit('Twin verified: '+s[1])
+            self.staged.clear();self.last_plan=None;self.populate();self.load_history()
+            messagebox.showinfo('Applied','Registry readback verified. Check affected Windows features manually.')
+        except Exception as e:
+            errors=[]
+            for s,old in reversed(applied):
+                try:restore_value(s,old);self.record({'kind':'auto_rollback','index':SETTINGS.index(s),'result':'restored'})
+                except Exception as ex:errors.append(str(ex))
+            messagebox.showerror('Plan stopped',str(e)+'\nRollback errors: '+str(errors))
+    def restore_point(self):
+        if not admin():messagebox.showwarning('Elevation required','Run as Administrator.');return
+        if not messagebox.askyesno('Restore point','Request a Windows System Restore checkpoint?\n\nSystem Protection must be enabled; Windows can refuse frequent checkpoints.'):return
+        def job():
+            command=['powershell.exe','-NoProfile','-NonInteractive','-Command',
+                     '$ErrorActionPreference="Stop"; Checkpoint-Computer -Description "DominionDeck Digital Twin" -RestorePointType MODIFY_SETTINGS']
+            r=subprocess.run(command,capture_output=True,text=True,timeout=120,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            self.emit('Restore point exit '+str(r.returncode)+' '+(r.stdout+r.stderr).strip())
+            self.record({'kind':'restore_point','returncode':r.returncode,'output':(r.stdout+r.stderr)[-2000:]})
+        self.work(job,'Create restore point')
+    def autoload(self):
+        missing=[m for m in ('psutil',) if importlib.util.find_spec(m) is None]
+        if not missing:messagebox.showinfo('Dependencies','All optional libraries are available. Core GUI uses Python standard library.');return
+        if not messagebox.askyesno('Optional autoloader','Optional library: '+', '.join(missing)+'\n\nInstall into this Python environment using pip? Internet access may be required. The GUI works without it.') :return
+        def job():
+            r=subprocess.run([sys.executable,'-m','pip','install',*missing],capture_output=True,text=True,timeout=180)
+            self.emit('Autoloader exit '+str(r.returncode)+'\n'+(r.stdout+r.stderr)[-3000:])
+        self.work(job,'Optional dependency installation')
+    def start_monitor(self):
+        if self.monitor_enabled:return
+        self.monitor_enabled=True;self.emit('Safe monitor enabled: read-only disk and crash-dump checks every 60 seconds.')
+        self.root.after(1000,self.monitor_tick)
+    def stop_monitor(self):self.monitor_enabled=False;self.emit('Safe monitor stopped.')
+    def monitor_tick(self):
+        if not self.monitor_enabled:return
+        try:
+            drive=Path(os.environ.get('SystemDrive','C:')+'\\');usage=shutil.disk_usage(drive)
+            free=100*usage.free/max(usage.total,1)
+            if free<15:self.emit(f'ADVISORY: System drive free space {free:.1f}%; inspect storage.')
+            dump=Path(os.environ.get('SystemRoot',r'C:\Windows'))/'Minidump'
+            latest=max((p.stat().st_mtime for p in dump.glob('*.dmp')),default=0)
+            if latest and latest>getattr(self,'last_dump_seen',0):
+                self.emit('ADVISORY: New or existing minidump detected; investigate with WinDbg.')
+                self.last_dump_seen=latest
+        except Exception as e:self.emit('Monitor collection warning: '+str(e))
+        self.root.after(60000,self.monitor_tick)
+
+if __name__=='__main__':
+    if not WIN:
+        print('This application requires Windows 10 or 11.');sys.exit(1)
+    root=tk.Tk();DigitalTwinApp(root);root.mainloop()
